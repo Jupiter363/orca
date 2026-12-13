@@ -25,6 +25,7 @@ import {
 import type { ServeBundlePark } from '../../../../shared/remote-runtime/serve-supervisor/serve-bundle-park'
 import { createSupervisedParkWatch } from './serve-supervised-park-watch'
 import type { AppImageBuildState } from '../updates/serve-appimage-update'
+import type { SupervisedOrcadUpdate } from '../updates/serve-orcad-update-controller'
 
 export const SERVE_INSTALL_HOLD_POLL_MS = 2_000
 /** A hold this long is reported as stuck; it still never times out into a spawn. */
@@ -58,6 +59,8 @@ export type SupervisedServeOptions = {
   setRepeating?: (callback: () => void, ms: number) => () => void
   /** The AppImage this build was unpacked from, checked before each start; null elsewhere. */
   appImageUpdate?: SupervisedAppImageUpdate | null
+  /** Runs each generation in place of `runOnce` and settles the standalone server's cutovers; null elsewhere. */
+  orcadUpdate?: SupervisedOrcadUpdate | null
 }
 
 export type SupervisedAppImageUpdate = {
@@ -130,9 +133,12 @@ export async function superviseServeService(options: SupervisedServeOptions): Pr
   let record: ServeSupervisorBrake | null = (options.readBrake ?? readServeSupervisorBrake)(
     options.userDataPath
   )
-  if (options.force) {
+  const resetBrake = (): void => {
     ;(options.clearBrake ?? clearServeSupervisorBrake)(options.userDataPath)
     record = null
+  }
+  if (options.force) {
+    resetBrake()
   }
   const refuseGaveUp = (gaveUp: { reason: string }): number => {
     log(`[serve] Not starting: ${gaveUp.reason} ${SERVE_GAVE_UP_ADVICE}`)
@@ -256,14 +262,27 @@ export async function superviseServeService(options: SupervisedServeOptions): Pr
         return refuseGaveUp(record.gaveUp)
       }
 
+      const runOnce = options.orcadUpdate?.runGeneration ?? options.runOnce
       const attempt = parkWatch
-        ? await parkWatch.during(options.runOnce)
-        : { parked: false, settled: await settle(options.runOnce) }
+        ? await parkWatch.during(runOnce)
+        : { parked: false, settled: await settle(runOnce) }
+      const orcad = options.orcadUpdate?.takeOutcome() ?? 'none'
+      // Only a build that committed its cutover has earned a clean brake, stop or no stop.
+      if (orcad === 'activated') {
+        resetBrake()
+      }
       if (stopped) {
         break
       }
       if (attempt.parked) {
         // Desktop update parks do not count against the crash brake.
+        continue
+      }
+      if (orcad === 'stop') {
+        return 0
+      }
+      if (orcad !== 'none') {
+        standbyAttempt = 0
         continue
       }
       let failure: string
@@ -303,6 +322,7 @@ export async function superviseServeService(options: SupervisedServeOptions): Pr
     }
     return 0
   } finally {
+    await options.orcadUpdate?.close()
     removeStopListener()
     resetSupervisedServeStop()
     parkWatch?.close()
